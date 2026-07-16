@@ -1,14 +1,42 @@
 require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
-const Groq = require("groq-sdk/index.js");
+const Groq = require("groq-sdk");
 const axios = require("axios");
 const { extract } = require("@extractus/article-extractor");
 const cheerio = require("cheerio");
 
 const app = express();
-app.use(cors());
-app.use(express.json({ limit: '50mb' }));
+
+// ==========================================
+// CORS
+// cors() handles preflight (OPTIONS) automatically, so no manual
+// app.options() handler is needed. On Express 5 a bare "*" path
+// string throws a path-to-regexp error and crashes on boot.
+//
+// Set ALLOWED_ORIGINS to a comma-separated list of sites that may call
+// this API (e.g. "https://your-site.netlify.app,http://localhost:5500").
+// Leave it unset to allow any origin — fine for local dev, but set it
+// in the Render dashboard once you know your Netlify URL.
+// ==========================================
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+app.use(cors({
+    origin: (origin, callback) => {
+        // No allow-list configured → allow everything (dev-friendly default).
+        // No Origin header (curl, server-to-server, same-origin) → allow.
+        if (allowedOrigins.length === 0 || !origin) return callback(null, true);
+        if (allowedOrigins.includes(origin)) return callback(null, true);
+        return callback(new Error(`Origin ${origin} not allowed by CORS`));
+    },
+    methods: ["GET", "POST", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"]
+}));
+
+app.use(express.json({ limit: "50mb" }));
 
 const groq = new Groq({
     apiKey: process.env.GROQ_API_KEY
@@ -16,17 +44,15 @@ const groq = new Groq({
 
 function extractTextFromHTML(html) {
     const $ = cheerio.load(html);
-    
-    $('script, style, nav, header, footer, .advertisement, .ads, .sidebar').remove();
-    
-    let content = '';
-    
+    $("script, style, nav, header, footer, .advertisement, .ads, .sidebar").remove();
+
+    let content = "";
     const selectors = [
-        'article', '.story-body', '.story-content', '.post-content', 
-        '.entry-content', '.article-content', '.content', 'main',
-        '.blog-post', '.post', '.story-text', '.article-body'
+        "article", ".story-body", ".story-content", ".post-content",
+        ".entry-content", ".article-content", ".content", "main",
+        ".blog-post", ".post", ".story-text", ".article-body"
     ];
-    
+
     for (const selector of selectors) {
         const el = $(selector);
         if (el.length > 0) {
@@ -34,17 +60,18 @@ function extractTextFromHTML(html) {
             if (content.length > 200) break;
         }
     }
-    
+
     if (content.length < 200) {
-        content = $('body').text().trim();
+        content = $("body").text().trim();
     }
-    
-    content = content.replace(/\s+/g, ' ').replace(/\n+/g, '\n').trim();
+
+    content = content.replace(/\s+/g, " ").replace(/\n+/g, "\n").trim();
     return content;
 }
 
+// Health check / root — Render pings this to confirm the service is up.
 app.get("/", (req, res) => {
-    res.send("Server Running");
+    res.json({ status: "ok", service: "brevify-backend" });
 });
 
 app.post("/summarize", async (req, res) => {
@@ -64,18 +91,18 @@ app.post("/summarize", async (req, res) => {
         if (text.startsWith("http://") || text.startsWith("https://")) {
             try {
                 console.log("Extracting URL:", text);
-                
+
                 let article = null;
                 try {
                     article = await extract(text, {
                         headers: {
-                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+                            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
                         }
                     });
                 } catch (e) {
                     console.log("Extractor failed:", e.message);
                 }
-                
+
                 if (article && article.content && article.content.length > 200) {
                     content = article.content;
                     console.log("Extracted via article-extractor, length:", content.length);
@@ -84,14 +111,10 @@ app.post("/summarize", async (req, res) => {
                     const response = await axios.get(text, {
                         timeout: 15000,
                         headers: {
-                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                            'Accept-Language': 'en-US,en;q=0.5',
-                            'Accept-Encoding': 'gzip, deflate, br'
-                        },
-                        maxRedirects: 5
+                            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+                        }
                     });
-                    
+
                     if (response.status === 200) {
                         const extractedText = extractTextFromHTML(response.data);
                         if (extractedText && extractedText.length > 200) {
@@ -127,37 +150,21 @@ app.post("/summarize", async (req, res) => {
         }
 
         console.log("Sending to Groq...");
-        console.log("Content preview:", content.substring(0, 200) + "...");
 
-        // ==========================================
-        // DETAILED SUMMARY - INCREASED TOKENS
-        // ==========================================
         const completion = await groq.chat.completions.create({
             model: "llama-3.3-70b-versatile",
             messages: [
                 {
                     role: "system",
-                    content: `You are a professional AI summarizer. 
-                    
-CRITICAL RULES:
-- Provide a VERY DETAILED and COMPREHENSIVE summary (minimum 300 words)
-- Include ALL main points, arguments, and key details
-- Write in complete paragraphs with proper structure
-- Include specific examples, data points, and important quotes
-- Capture the author's complete argument and reasoning
-- Explain complex concepts clearly
-- Don't skip any important information
-- Format: 5-7 detailed paragraphs
-- No bullet points, no markdown
-- Write in a clear, professional tone`
+                    content: "Summarize in 5-7 bullet points. No headings. No markdown. Keep it concise."
                 },
                 {
                     role: "user",
-                    content: `Provide a VERY DETAILED and COMPREHENSIVE summary of this article. Include ALL important points, arguments, examples, and key details. Write at least 300 words:\n\n${content.substring(0, 10000)}`
+                    content: `Summarize this article in 5-7 bullet points:\n\n${content.substring(0, 3000)}`
                 }
             ],
-            temperature: 0.5,
-            max_tokens: 2500  // Increased from 2000 to 2500
+            temperature: 0.3,
+            max_tokens: 400
         });
 
         const summary = completion.choices[0].message.content.trim();
@@ -178,6 +185,6 @@ CRITICAL RULES:
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-    console.log("Server running on http://localhost:" + PORT);
+app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server running on port ${PORT}`);
 });
